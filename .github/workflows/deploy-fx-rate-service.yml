@@ -1,0 +1,49 @@
+name: fx-rate-service
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'fx-rate-service/**'
+      - '.github/workflows/deploy-fx-rate-service.yml'
+
+  pull_request:
+    paths:
+      - 'fx-rate-service/**'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: fx-rate-service
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: fx-rate-service/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check TypeScript
+        run: npm run typecheck
+
+      - name: Package application
+        env:
+          AWS_ACCESS_KEY_ID: dummy
+          AWS_SECRET_ACCESS_KEY: dummy
+          AWS_REGION: us-west-1
+        run: npx osls package --stage prod --region us-west-1

@@ -1,0 +1,14 @@
+node_modules/
+.serverless/
+.esbuild/
+dist/
+.env
+.env.*
+!.env.example
+node_modules/
+.serverless/
+.esbuild/
+dist/
+.env
+.env.*
+!.env.example
