@@ -28,7 +28,10 @@ async function timed<T>(
 ): Promise<[T, number]> {
   const start = performance.now();
   const result = await fn();
-  return [result, Math.round(performance.now() - start)];
+  return [
+    result,
+    Math.round(performance.now() - start),
+  ];
 }
 
 export function validate(input: PlaceOrderInput) {
@@ -57,17 +60,17 @@ export function validate(input: PlaceOrderInput) {
 }
 
 /**
- * STAGE 3: Event-driven order processing.
+ * STAGE 4: Transactional outbox.
  *
- * Save order as PENDING in PostgreSQL.
- * Publish OrderPlaced to Kafka.
- * Later consume InventoryResult to update the order.
+ * Save the order and outgoing event together
+ * in ONE PostgreSQL transaction.
  *
- * Known limitation: database insert and Kafka publish
- * are two separate writes. Stage 4 fixes this.
+ * A separate OutboxRelay publishes events to Kafka.
  */
 @Injectable()
-export class OrdersService implements OnApplicationBootstrap {
+export class OrdersService
+  implements OnApplicationBootstrap
+{
   private readonly logger = new Logger(OrdersService.name);
 
   constructor(
@@ -100,10 +103,20 @@ export class OrdersService implements OnApplicationBootstrap {
       (product.priceUsd * quantity * fx.rate).toFixed(2),
     );
 
-    // Write 1: Save the order in PostgreSQL.
+    const event: OrderPlaced = {
+      eventId: randomUUID(),
+      type: 'OrderPlaced',
+      occurredAt: new Date().toISOString(),
+      orderId: id,
+      sku,
+      quantity,
+    };
+
+    // One transaction saves BOTH the order and event.
     const [order, dbMs] = await timed(() =>
-      this.db
-        .query(
+      this.db.transaction(async (tx) => {
+        // 1. Save the order.
+        const { rows } = await tx.query(
           `INSERT INTO orders
            (id, sku, quantity, currency, unit_price_usd,
             fx_rate, total, status)
@@ -118,31 +131,26 @@ export class OrdersService implements OnApplicationBootstrap {
             fx.rate,
             total,
           ],
-        )
-        .then((result) => result.rows[0]),
+        );
+
+        // 2. Save the event in the outbox.
+        await tx.query(
+          `INSERT INTO outbox
+           (id, topic, msg_key, payload)
+           VALUES ($1, $2, $3, $4)`,
+          [
+            event.eventId,
+            TOPICS.ordersPlaced,
+            id,
+            JSON.stringify(event),
+          ],
+        );
+
+        return rows[0];
+      }),
     );
 
-    // Write 2: Publish an event to Kafka.
-    const event: OrderPlaced = {
-      eventId: randomUUID(),
-      type: 'OrderPlaced',
-      occurredAt: new Date().toISOString(),
-      orderId: id,
-      sku,
-      quantity,
-    };
-
-    const [, publishMs] = await timed(() =>
-      this.kafka.publish([
-        {
-          topic: TOPICS.ordersPlaced,
-          key: id,
-          value: event,
-        },
-      ]),
-    );
-
-    // Return without waiting for Inventory.
+    // No direct Kafka publish here.
     return {
       order,
       fx: {
@@ -153,15 +161,17 @@ export class OrdersService implements OnApplicationBootstrap {
       timings: {
         fxMs,
         dbMs,
-        publishMs,
-        totalMs: Math.round(performance.now() - started),
+        totalMs: Math.round(
+          performance.now() - started,
+        ),
       },
       next: `GET /orders/${id}`,
     };
   }
 
-  // Process Inventory's response.
-  private async onInventoryResult(event: InventoryResult) {
+  private async onInventoryResult(
+    event: InventoryResult,
+  ) {
     const status =
       event.type === 'StockReserved'
         ? 'CONFIRMED'
@@ -194,7 +204,9 @@ export class OrdersService implements OnApplicationBootstrap {
     );
 
     if (!rows[0]) {
-      throw new NotFoundException('Order not found');
+      throw new NotFoundException(
+        'Order not found',
+      );
     }
 
     return rows[0];
@@ -202,12 +214,18 @@ export class OrdersService implements OnApplicationBootstrap {
 
   async list(limit: number) {
     const safeLimit = Math.min(
-      Math.max(Number.isFinite(limit) ? limit : 20, 1),
+      Math.max(
+        Number.isFinite(limit) ? limit : 20,
+        1,
+      ),
       100,
     );
 
     const { rows } = await this.db.query(
-      'SELECT * FROM orders ORDER BY created_at DESC LIMIT $1',
+      `SELECT *
+       FROM orders
+       ORDER BY created_at DESC
+       LIMIT $1`,
       [safeLimit],
     );
 
